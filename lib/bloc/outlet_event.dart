@@ -28,7 +28,15 @@ class UpdateRadius extends OutletEvent {
 class UploadExcel extends OutletEvent {
   final String fileName;
   final List<int> fileBytes;
-  const UploadExcel({required this.fileName, required this.fileBytes});
+  final List<String>? selectedSheetNames;
+  final bool combineIntoSingleBatch;
+
+  const UploadExcel({
+    required this.fileName,
+    required this.fileBytes,
+    this.selectedSheetNames,
+    this.combineIntoSingleBatch = true,
+  });
 }
 
 class SelectOutlet extends OutletEvent {

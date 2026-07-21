@@ -7,6 +7,8 @@ import '../../bloc/outlet_state.dart';
 import '../../services/excel_service.dart';
 import '../../services/download_service.dart';
 
+import 'multi_sheet_dialog.dart';
+
 class UploadCardWidget extends StatelessWidget {
   const UploadCardWidget({super.key});
 
@@ -29,9 +31,34 @@ class UploadCardWidget extends StatelessWidget {
           return;
         }
 
-        context.read<OutletBloc>().add(
-              UploadExcel(fileName: file.name, fileBytes: bytes),
-            );
+        final sheetsInfo = ExcelService().inspectSheets(bytes);
+
+        if (sheetsInfo.length > 1) {
+          if (!context.mounted) return;
+          final dialogResult = await MultiSheetSelectionDialog.show(
+            context,
+            fileName: file.name,
+            sheetsInfo: sheetsInfo,
+          );
+
+          if (dialogResult == null || dialogResult.selectedSheets.isEmpty) {
+            return; // User cancelled import
+          }
+
+          if (!context.mounted) return;
+          context.read<OutletBloc>().add(
+                UploadExcel(
+                  fileName: file.name,
+                  fileBytes: bytes,
+                  selectedSheetNames: dialogResult.selectedSheets,
+                  combineIntoSingleBatch: dialogResult.combineIntoSingleBatch,
+                ),
+              );
+        } else {
+          context.read<OutletBloc>().add(
+                UploadExcel(fileName: file.name, fileBytes: bytes),
+              );
+        }
       }
     } catch (e) {
       ScaffoldMessenger.of(context).showSnackBar(

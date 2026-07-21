@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:outlet_grouper_flutter/models/outlet.dart';
 import 'package:outlet_grouper_flutter/services/dbscan.dart';
+import 'package:outlet_grouper_flutter/services/excel_service.dart';
 
 void main() {
   group('Clustering Service Tests', () {
@@ -82,6 +83,23 @@ void main() {
       expect(nycClusterNumber, isNot(equals(laClusterNumber)));
       expect(nycClusterNumber, isNot(equals(chicagoClusterNumber)));
       expect(laClusterNumber, isNot(equals(chicagoClusterNumber)));
+    });
+
+    test('ExcelService inspectSheets and multi-sheet target parsing works', () {
+      final excelService = ExcelService();
+      final bytes = excelService.generateTemplateExcel();
+
+      expect(bytes, isNotNull);
+      if (bytes != null) {
+        final sheets = excelService.inspectSheets(bytes);
+        expect(sheets.isNotEmpty, isTrue);
+        expect(sheets.values.first, equals(1)); // 1 sample row
+
+        final result = excelService.parseAndValidateExcel(bytes, targetSheets: sheets.keys.toList());
+        expect(result.isValid, isTrue);
+        expect(result.data.length, equals(1));
+        expect(result.data.first['name'], contains('Eiffel Tower Cafe'));
+      }
     });
   });
 }

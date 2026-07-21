@@ -266,138 +266,76 @@ class OutletBloc extends Bloc<OutletEvent, OutletState> {
     emit(state.copyWith(isUploading: true, uploadErrors: []));
     
     try {
-      // 1. Parse Excel data
-      final parseResult = _excelService.parseAndValidateExcel(event.fileBytes);
-      if (!parseResult.isValid) {
-        emit(state.copyWith(
-          isUploading: false,
-          uploadErrors: parseResult.errors,
-        ));
-        return;
-      }
-
+      final selectedSheets = event.selectedSheetNames;
+      final combine = event.combineIntoSingleBatch;
+      final cleanFileName = event.fileName.replaceAll('.xlsx', '');
       final timeStr = DateTime.now().toLocal().toString().split('.')[0].substring(11, 16);
-      final cleanName = event.fileName.replaceAll('.xlsx', '');
-      final batchName = '$cleanName ($timeStr)';
-      final tempBatchId = 'local_${DateTime.now().millisecondsSinceEpoch}';
 
-      print('[Upload] Excel file parsed successfully. Found ${parseResult.data.length} outlets. Starting parallel geocoding...');
-      final stopwatch = Stopwatch()..start();
+      if (!combine && selectedSheets != null && selectedSheets.length > 1) {
+        // Import each sheet as a separate batch
+        final allErrors = <String>[];
+        String? lastImportedBatchId;
+        int importedBatchCount = 0;
 
-      // 2. Parallel Geocoding
-      final List<Future<Map<String, dynamic>>> geocodeFutures = parseResult.data.map((item) async {
-        final double lat = item['latitude'];
-        final double lng = item['longitude'];
-        final String name = item['name'];
-        final address = await _geocodingService.reverseGeocode(lat, lng);
-        return {
-          'name': name,
-          'latitude': lat,
-          'longitude': lng,
-          'address': address,
-          'code': item['code'],
-          'contactPerson': item['contactPerson'],
-          'phone': item['phone'],
-          'segmentation': item['segmentation'],
-          'type': item['type'],
-        };
-      }).toList();
+        for (final sheetName in selectedSheets) {
+          final parseResult = _excelService.parseAndValidateExcel(event.fileBytes, targetSheets: [sheetName]);
+          if (!parseResult.isValid) {
+            allErrors.addAll(parseResult.errors);
+            continue;
+          }
 
-      final geocodedItems = await Future.wait(geocodeFutures);
-      stopwatch.stop();
-      print('[Upload] Parallel geocoding completed for ${geocodedItems.length} items in ${stopwatch.elapsedMilliseconds}ms.');
-
-      // We have all geocoded items. Now we attempt to write to Firestore with timeout.
-      String selectedId = tempBatchId;
-      bool firestoreWriteSuccess = false;
-
-      try {
-        print('[Upload] Attempting to create Firestore batch document for "$batchName"...');
-        // Create batch document in Firestore (with timeout)
-        final batchDoc = await _firestore.collection('batches').add({
-          'name': batchName,
-          'createdAt': DateTime.now().millisecondsSinceEpoch,
-        }).timeout(const Duration(seconds: 3));
-        print('[Upload] Batch document created with ID: ${batchDoc.id}. Executing Firestore batch write...');
-
-        final batchWrite = _firestore.batch();
-        for (final item in geocodedItems) {
-          final newOutletRef = _firestore.collection('outlets').doc();
-          batchWrite.set(newOutletRef, {
-            'name': item['name'],
-            'latitude': item['latitude'],
-            'longitude': item['longitude'],
-            'street': item['address'].street,
-            'district': item['address'].district,
-            'city': item['address'].city,
-            'state': item['address'].state,
-            'country': item['address'].country,
-            'batchId': batchDoc.id,
-            'isCentroid': false,
-            'code': item['code'],
-            'contactPerson': item['contactPerson'],
-            'phone': item['phone'],
-            'segmentation': item['segmentation'],
-            'type': item['type'],
-          });
+          final batchName = '$cleanFileName - $sheetName ($timeStr)';
+          final batchId = await _createBatchFromParsedData(batchName, parseResult.data);
+          if (batchId != null) {
+            lastImportedBatchId = batchId;
+            importedBatchCount++;
+          }
         }
 
-        await batchWrite.commit().timeout(const Duration(seconds: 3));
-        selectedId = batchDoc.id;
-        firestoreWriteSuccess = true;
-        print('[Upload] Firestore batch write committed successfully.');
-      } catch (firestoreError) {
-        print('[Upload] Firestore upload failed or timed out (falling back to local memory): $firestoreError');
+        if (allErrors.isNotEmpty && importedBatchCount == 0) {
+          emit(state.copyWith(isUploading: false, uploadErrors: allErrors));
+          return;
+        }
+
+        add(const LoadBatches());
+        if (lastImportedBatchId != null) {
+          add(SelectBatch(lastImportedBatchId));
+        }
+
+        emit(state.copyWith(
+          isUploading: false,
+          uploadErrors: allErrors,
+          successMessage: 'Successfully imported $importedBatchCount separate sheet batches from "$cleanFileName"',
+        ));
+      } else {
+        // Combined or single-sheet batch
+        final parseResult = _excelService.parseAndValidateExcel(event.fileBytes, targetSheets: selectedSheets);
+        if (!parseResult.isValid) {
+          emit(state.copyWith(
+            isUploading: false,
+            uploadErrors: parseResult.errors,
+          ));
+          return;
+        }
+
+        String batchName;
+        if (selectedSheets != null && selectedSheets.length > 1) {
+          batchName = '$cleanFileName (Combined ${selectedSheets.length} sheets) ($timeStr)';
+        } else {
+          batchName = '$cleanFileName ($timeStr)';
+        }
+
+        final batchId = await _createBatchFromParsedData(batchName, parseResult.data);
+        add(const LoadBatches());
+        if (batchId != null) {
+          add(SelectBatch(batchId));
+        }
+
+        emit(state.copyWith(
+          isUploading: false,
+          successMessage: 'Successfully imported ${parseResult.data.length} outlets into batch "$batchName"',
+        ));
       }
-
-      // 3. Regardless of Firestore success, we always populate local memory to guarantee availability
-      final localOutletsList = geocodedItems.asMap().entries.map((entry) {
-        final idx = entry.key;
-        final item = entry.value;
-        return Outlet(
-          id: '${selectedId}_$idx',
-          name: item['name'],
-          latitude: item['latitude'],
-          longitude: item['longitude'],
-          street: item['address'].street,
-          district: item['address'].district,
-          city: item['address'].city,
-          state: item['address'].state,
-          country: item['address'].country,
-          batchId: selectedId,
-          isCentroid: false,
-          code: item['code'],
-          contactPerson: item['contactPerson'],
-          phone: item['phone'],
-          segmentation: item['segmentation'],
-          type: item['type'],
-        );
-      }).toList();
-
-      final newLocalBatch = ImportBatch(
-        id: selectedId,
-        name: batchName,
-        createdAt: DateTime.now(),
-        outletCount: localOutletsList.length,
-      );
-
-      _localBatches.add(newLocalBatch);
-      _localOutlets[selectedId] = localOutletsList;
-      print('[Upload] Local in-memory batch storage populated for batch "$batchName" (${localOutletsList.length} items).');
-
-      // 4. Reload list of batches and select the imported batch
-      add(const LoadBatches());
-      add(SelectBatch(selectedId));
-
-      final successMsg = firestoreWriteSuccess
-          ? 'Successfully imported ${parseResult.data.length} outlets into batch "$batchName" (Saved to cloud)'
-          : 'Successfully imported ${parseResult.data.length} outlets into batch "$batchName" (Saved to local memory)';
-
-      emit(state.copyWith(
-        isUploading: false,
-        isCloudConnected: firestoreWriteSuccess,
-        successMessage: successMsg,
-      ));
     } catch (e) {
       print('[Upload] Unexpected error occurred during UploadExcel handler: $e');
       emit(state.copyWith(
@@ -406,6 +344,110 @@ class OutletBloc extends Bloc<OutletEvent, OutletState> {
         uploadErrors: ['Unexpected error occurred during import: ${e.toString()}'],
       ));
     }
+  }
+
+  Future<String?> _createBatchFromParsedData(String batchName, List<Map<String, dynamic>> data) async {
+    final tempBatchId = 'local_${DateTime.now().millisecondsSinceEpoch}_${data.length}';
+    print('[Upload] Starting parallel geocoding for batch "$batchName" (${data.length} items)...');
+    final stopwatch = Stopwatch()..start();
+
+    final List<Future<Map<String, dynamic>>> geocodeFutures = data.map((item) async {
+      final double lat = item['latitude'];
+      final double lng = item['longitude'];
+      final String name = item['name'];
+      final address = await _geocodingService.reverseGeocode(lat, lng);
+      return {
+        'name': name,
+        'latitude': lat,
+        'longitude': lng,
+        'address': address,
+        'code': item['code'],
+        'contactPerson': item['contactPerson'],
+        'phone': item['phone'],
+        'segmentation': item['segmentation'],
+        'type': item['type'],
+      };
+    }).toList();
+
+    final geocodedItems = await Future.wait(geocodeFutures);
+    stopwatch.stop();
+    print('[Upload] Parallel geocoding completed for ${geocodedItems.length} items in ${stopwatch.elapsedMilliseconds}ms.');
+
+    String selectedId = tempBatchId;
+    bool firestoreWriteSuccess = false;
+
+    try {
+      print('[Upload] Attempting to create Firestore batch document for "$batchName"...');
+      final batchDoc = await _firestore.collection('batches').add({
+        'name': batchName,
+        'createdAt': DateTime.now().millisecondsSinceEpoch,
+      }).timeout(const Duration(seconds: 3));
+
+      final batchWrite = _firestore.batch();
+      for (final item in geocodedItems) {
+        final newOutletRef = _firestore.collection('outlets').doc();
+        batchWrite.set(newOutletRef, {
+          'name': item['name'],
+          'latitude': item['latitude'],
+          'longitude': item['longitude'],
+          'street': item['address'].street,
+          'district': item['address'].district,
+          'city': item['address'].city,
+          'state': item['address'].state,
+          'country': item['address'].country,
+          'batchId': batchDoc.id,
+          'isCentroid': false,
+          'code': item['code'],
+          'contactPerson': item['contactPerson'],
+          'phone': item['phone'],
+          'segmentation': item['segmentation'],
+          'type': item['type'],
+        });
+      }
+
+      await batchWrite.commit().timeout(const Duration(seconds: 3));
+      selectedId = batchDoc.id;
+      firestoreWriteSuccess = true;
+      print('[Upload] Firestore batch write committed successfully.');
+    } catch (firestoreError) {
+      print('[Upload] Firestore upload failed or timed out (falling back to local memory): $firestoreError');
+    }
+
+    final localOutletsList = geocodedItems.asMap().entries.map((entry) {
+      final idx = entry.key;
+      final item = entry.value;
+      return Outlet(
+        id: '${selectedId}_$idx',
+        name: item['name'],
+        latitude: item['latitude'],
+        longitude: item['longitude'],
+        street: item['address'].street,
+        district: item['address'].district,
+        city: item['address'].city,
+        state: item['address'].state,
+        country: item['address'].country,
+        batchId: selectedId,
+        isCentroid: false,
+        code: item['code'],
+        contactPerson: item['contactPerson'],
+        phone: item['phone'],
+        segmentation: item['segmentation'],
+        type: item['type'],
+      );
+    }).toList();
+
+    final newLocalBatch = ImportBatch(
+      id: selectedId,
+      name: batchName,
+      createdAt: DateTime.now(),
+      outletCount: localOutletsList.length,
+    );
+
+    _localBatches.add(newLocalBatch);
+    _localOutlets[selectedId] = localOutletsList;
+    print('[Upload] Local in-memory batch storage populated for batch "$batchName" (${localOutletsList.length} items).');
+
+    return selectedId;
   }
 
   void _onSelectOutlet(SelectOutlet event, Emitter<OutletState> emit) {
